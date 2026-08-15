@@ -1,0 +1,10 @@
+Metric,"Original (Weighted, N=99)","Enhanced (Uniform, N=500)"
+2-Adic Correlation (ρ),0.0469,0.0382
+2-Adic p-value,0.055,N/A
+Stopping Time R²,0.9950,0.7153
+Stopping Time MSE,1.176,N/A
+Number of Nodes,50,250
+N (upper bound),99,500
+Embedding Dimension,32,32
+Walk Type,Weighted,Uniform
+Epochs,50,50
