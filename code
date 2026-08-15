@@ -1,0 +1,820 @@
+#!/usr/bin/env python3
+"""
+collatz_representation_enhanced.py
+
+Enhanced representation learning on Collatz‑Syracuse graphs.
+- Direct reverse graph construction (odd numbers ≤ N only)
+- Weighted (2‑adic) vs. uniform random walks
+- Spherical and hyperbolic embeddings
+- Linear regression probe with cross‑validation
+- Detailed 2‑adic correlation analysis (global + per valuation)
+- Baseline comparisons (random, uniform walks)
+- Hyperparameter grid search for beta, lambda_smooth, lambda_uniform
+- AUTOMATIC SCALING ANALYSIS over multiple N values
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import random
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Tuple, List, Dict, Optional, Any
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import networkx as nx
+import numpy as np
+import seaborn as sns
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from scipy.stats import spearmanr
+from sklearn.linear_model import LinearRegression
+from sklearn.model_selection import cross_val_score, KFold
+from sklearn.manifold import TSNE
+from tqdm import tqdm
+
+# ----------------------------------------------------------------------
+# Logging
+# ----------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] %(levelname)s - %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S"
+)
+logger = logging.getLogger(__name__)
+
+# ----------------------------------------------------------------------
+# Helper functions
+# ----------------------------------------------------------------------
+def v2(x: int) -> int:
+    """2‑adic valuation of x (x > 0)."""
+    return (x & -x).bit_length() - 1
+
+def convert_to_serializable(obj: Any) -> Any:
+    """Convert numpy/torch types to Python natives for JSON."""
+    if isinstance(obj, dict):
+        return {k: convert_to_serializable(v) for k, v in obj.items()}
+    elif isinstance(obj, (list, tuple)):
+        return [convert_to_serializable(item) for item in obj]
+    elif isinstance(obj, np.integer):
+        return int(obj)
+    elif isinstance(obj, np.floating):
+        return float(obj)
+    elif isinstance(obj, np.ndarray):
+        return obj.tolist()
+    elif isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().numpy().tolist()
+    else:
+        return obj
+
+# ----------------------------------------------------------------------
+# Configuration
+# ----------------------------------------------------------------------
+@dataclass
+class Config:
+    # Graph
+    n_max: int = 500                # odd numbers ≤ N
+
+    # Walks
+    beta: float = 0.5               # temperature for weighted walks
+    walks_per_node: int = 20
+    walk_length: int = 15
+    window: int = 4
+    max_pairs: int = 1_000_000
+    use_weighted: bool = True       # if False, uniform transitions
+
+    # Embedding model
+    embedding_dim: int = 32
+    model_type: str = "spherical"   # "spherical" or "hyperbolic"
+    tau: float = 0.07               # InfoNCE temperature (spherical only)
+    num_negatives: int = 20
+    lambda_smooth: float = 0.1
+    lambda_uniform: float = 0.1
+    uniform_max_batch: int = 512
+
+    # Training
+    epochs: int = 50
+    batch_size: int = 512
+    lr: float = 1e-3
+    grad_clip: float = 1.0
+    lr_scheduler_step: int = 10
+    lr_scheduler_gamma: float = 0.9
+
+    # Evaluation
+    eval_pairs: int = 50_000        # for correlation
+    reg_cv_folds: int = 5           # cross‑validation folds for linear probe
+
+    # Hyperparameter search (if enabled)
+    tune_beta: bool = False
+    beta_candidates: List[float] = field(default_factory=lambda: [0.1, 0.5, 1.0, 2.0])
+    tune_lambda: bool = False
+    lambda_candidates: List[float] = field(default_factory=lambda: [0.01, 0.1, 0.5])
+
+    # Scaling analysis
+    run_scaling_analysis: bool = True
+    scaling_n_values: List[int] = field(default_factory=lambda: [50, 100, 200, 500, 1000, 2000])
+
+    # Visualization
+    n_vis: int = 3000
+    tsne_perplexity: float = 30.0
+    fig_dpi: int = 300
+    output_dir: str = "outputs_enhanced"
+
+    # Reproducibility
+    seed: int = 42
+    device: str = field(default_factory=lambda: "cuda" if torch.cuda.is_available() else "cpu")
+
+    def __post_init__(self):
+        Path(self.output_dir).mkdir(parents=True, exist_ok=True)
+
+def set_global_seeds(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+# ----------------------------------------------------------------------
+# 1. Graph Builder (reverse graph directly)
+# ----------------------------------------------------------------------
+def build_reverse_graph(n_max: int) -> nx.DiGraph:
+    """
+    Build the reverse Syracuse graph over odd integers ≤ n_max.
+    Edge n -> m means m is a predecessor of n under the Syracuse map:
+        (3*m + 1) / 2^k = n   for some k >= 1.
+    We add edge only if m is odd and ≤ n_max.
+    """
+    g = nx.DiGraph()
+    odd_nodes = list(range(1, n_max + 1, 2))
+    g.add_nodes_from(odd_nodes)
+
+    # Precompute powers of 2 up to a safe limit
+    max_k = int(np.log2(3 * n_max + 1)) + 2
+    pow2 = [1 << k for k in range(max_k + 1)]
+
+    for n in tqdm(odd_nodes, desc=f"Building reverse graph N={n_max}", unit="node"):
+        for k in range(1, max_k + 1):
+            numerator = n * pow2[k] - 1
+            if numerator <= 0:
+                continue
+            if numerator % 3 != 0:
+                continue
+            m = numerator // 3
+            if m > n_max:
+                break   # further k will only increase m
+            if m % 2 == 1:        # m odd
+                # edge from n to m (n is the target in reverse graph)
+                g.add_edge(n, m, k=k)
+    return g
+
+# ----------------------------------------------------------------------
+# 2. Walk Engine
+# ----------------------------------------------------------------------
+class WalkEngine:
+    def __init__(self, g_rev: nx.DiGraph, values: np.ndarray,
+                 val_to_idx: Dict[int, int], beta: float,
+                 use_weighted: bool, seed: int):
+        self.rng = np.random.default_rng(seed)
+        self.values = values
+        self.val_to_idx = val_to_idx
+        self.num_nodes = len(values)
+        self.use_weighted = use_weighted
+        self.beta = beta
+
+        # Build transition tables: for each node, list of predecessor indices and cumulative probs
+        degrees = np.array([g_rev.out_degree(int(v)) for v in values], dtype=np.int64)
+        max_deg = max(degrees.max(), 1)
+        self.pred_idx = np.full((self.num_nodes, max_deg), -1, dtype=np.int64)
+        self.cum_probs = np.ones((self.num_nodes, max_deg), dtype=np.float64)
+        self.degrees = degrees
+
+        for i, u in enumerate(values):
+            preds = list(g_rev.successors(int(u)))
+            if not preds:
+                continue
+            if use_weighted:
+                ks = np.array([g_rev[int(u)][p]["k"] for p in preds], dtype=np.float64)
+                logits = -beta * ks
+                logits -= logits.max()
+                probs = np.exp(logits)
+                probs /= probs.sum()
+            else:
+                probs = np.ones(len(preds)) / len(preds)
+
+            d = len(preds)
+            self.pred_idx[i, :d] = [val_to_idx[p] for p in preds]
+            self.cum_probs[i, :d] = np.cumsum(probs)
+            self.cum_probs[i, d-1] = 1.0   # guard
+
+    def generate_walks(self, walks_per_node: int, walk_length: int) -> np.ndarray:
+        starts = np.repeat(np.arange(self.num_nodes, dtype=np.int64), walks_per_node)
+        num_walks = starts.size
+        walks = np.full((num_walks, walk_length + 1), -1, dtype=np.int64)
+        walks[:, 0] = starts
+        current = starts.copy()
+        active = self.degrees[current] > 0
+
+        for step in range(1, walk_length + 1):
+            if not active.any():
+                break
+            idx = np.flatnonzero(active)
+            cur = current[idx]
+            r = self.rng.random(idx.size)
+            choice = (r[:, None] > self.cum_probs[cur]).sum(axis=1)
+            nxt = self.pred_idx[cur, choice]
+            walks[idx, step] = nxt
+            current[idx] = nxt
+            active[idx] = self.degrees[nxt] > 0
+        return walks
+
+    def extract_context_pairs(self, walks: np.ndarray, window: int,
+                              max_pairs: int) -> Tuple[np.ndarray, np.ndarray]:
+        total = 0
+        for off in range(1, window + 1):
+            valid = (walks[:, :-off] >= 0) & (walks[:, off:] >= 0)
+            total += 2 * int(valid.sum())
+        keep_p = min(1.0, max_pairs / max(total, 1))
+
+        anchors, positives = [], []
+        for off in range(1, window + 1):
+            a, b = walks[:, :-off].ravel(), walks[:, off:].ravel()
+            valid = (a >= 0) & (b >= 0)
+            a, b = a[valid], b[valid]
+            for x, y in ((a, b), (b, a)):
+                mask = self.rng.random(x.size) < keep_p
+                anchors.append(x[mask])
+                positives.append(y[mask])
+
+        if not anchors:
+            return np.array([], dtype=np.int64), np.array([], dtype=np.int64)
+        anchors = np.concatenate(anchors)
+        positives = np.concatenate(positives)
+        if anchors.size > max_pairs:
+            sel = self.rng.choice(anchors.size, size=max_pairs, replace=False)
+            anchors, positives = anchors[sel], positives[sel]
+        perm = self.rng.permutation(anchors.size)
+        return anchors[perm], positives[perm]
+
+# ----------------------------------------------------------------------
+# 3. Embedding Models
+# ----------------------------------------------------------------------
+class SphericalEmbedding(nn.Module):
+    def __init__(self, num_nodes: int, dim: int):
+        super().__init__()
+        self.embedding = nn.Embedding(num_nodes, dim)
+        nn.init.normal_(self.embedding.weight, std=0.1)
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        return F.normalize(self.embedding(idx), p=2, dim=-1)
+
+    def all_embeddings(self) -> torch.Tensor:
+        return F.normalize(self.embedding.weight, p=2, dim=-1)
+
+class HyperbolicEmbedding(nn.Module):
+    """Poincaré ball model (dim‑dimensional) with trainable parameters."""
+    def __init__(self, num_nodes: int, dim: int, c: float = 1.0):
+        super().__init__()
+        self.c = c  # curvature (positive)
+        # Initialize embeddings in the ball (norm < 1/sqrt(c))
+        init_std = 0.1
+        self.embedding = nn.Embedding(num_nodes, dim)
+        nn.init.normal_(self.embedding.weight, std=init_std)
+
+    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+        z = self.embedding(idx)
+        # Clamp to ball
+        norm = z.norm(dim=-1, keepdim=True)
+        max_norm = 1.0 / math.sqrt(self.c) - 1e-5
+        if norm.max() > max_norm:
+            z = z / (norm + 1e-8) * max_norm
+        return z
+
+    def all_embeddings(self) -> torch.Tensor:
+        z = self.embedding.weight
+        norm = z.norm(dim=-1, keepdim=True)
+        max_norm = 1.0 / math.sqrt(self.c) - 1e-5
+        if norm.max() > max_norm:
+            z = z / (norm + 1e-8) * max_norm
+        return z
+
+def poincare_distance(u: torch.Tensor, v: torch.Tensor, c: float = 1.0) -> torch.Tensor:
+    """Compute Poincaré distance between batches of vectors u and v (both in ball)."""
+    if u.dim() == 2 and v.dim() == 2:
+        norm_u_sq = (u**2).sum(dim=-1, keepdim=True)
+        norm_v_sq = (v**2).sum(dim=-1, keepdim=True)
+        diff_norm_sq = ((u - v)**2).sum(dim=-1, keepdim=True)
+        denom = (1 - norm_u_sq) * (1 - norm_v_sq)
+        arg = 1 + 2 * c * diff_norm_sq / (denom + 1e-10)
+        arg = torch.clamp(arg, min=1+1e-7)
+        dist = torch.acosh(arg)
+        return dist.squeeze(-1)
+    else:
+        raise NotImplementedError("Batch with negatives not implemented; use loop.")
+
+# ----------------------------------------------------------------------
+# 4. Training functions
+# ----------------------------------------------------------------------
+def train_spherical(cfg: Config, num_nodes: int, anchors: np.ndarray,
+                    positives: np.ndarray, edge_index: np.ndarray,
+                    dim: int) -> SphericalEmbedding:
+    """Original InfoNCE training on sphere."""
+    device = torch.device(cfg.device)
+    model = SphericalEmbedding(num_nodes, dim).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=cfg.lr_scheduler_step,
+                                                gamma=cfg.lr_scheduler_gamma)
+
+    anchors_t = torch.from_numpy(anchors).to(device)
+    positives_t = torch.from_numpy(positives).to(device)
+    num_pairs = anchors_t.numel()
+
+    if num_pairs == 0:
+        raise ValueError("No context pairs.")
+
+    # edges for smoothness
+    if edge_index is not None and edge_index.shape[1] > 0:
+        edge_u = torch.from_numpy(edge_index[0]).to(device)
+        edge_v = torch.from_numpy(edge_index[1]).to(device)
+        num_edges = edge_u.numel()
+    else:
+        edge_u = edge_v = None
+        num_edges = 0
+
+    for epoch in range(1, cfg.epochs + 1):
+        perm = torch.randperm(num_pairs, device=device)
+        running_loss = 0.0
+        for start in range(0, num_pairs, cfg.batch_size):
+            idx = perm[start:start+cfg.batch_size]
+            a = anchors_t[idx]
+            p = positives_t[idx]
+            bsz = a.size(0)
+
+            # negative sampling
+            neg_idx = torch.randint(0, num_nodes, (bsz, cfg.num_negatives), device=device)
+            z_a = model(a)
+            z_p = model(p)
+            z_n = model(neg_idx)
+
+            # InfoNCE
+            pos_logit = (z_a * z_p).sum(dim=-1, keepdim=True) / cfg.tau
+            neg_logits = torch.einsum("bd,bmd->bm", z_a, z_n) / cfg.tau
+            logits = torch.cat([pos_logit, neg_logits], dim=1)
+            labels = torch.zeros(bsz, dtype=torch.long, device=device)
+            loss_nce = F.cross_entropy(logits, labels)
+
+            # Smoothness
+            if num_edges > 0:
+                e_idx = torch.randint(0, num_edges, (bsz,), device=device)
+                z_u = model(edge_u[e_idx])
+                z_v = model(edge_v[e_idx])
+                loss_smooth = ((z_u - z_v)**2).sum(dim=-1).mean()
+            else:
+                loss_smooth = torch.tensor(0.0, device=device)
+
+            # Uniformity
+            z_u_sample = z_a[:cfg.uniform_max_batch]
+            if z_u_sample.size(0) >= 2:
+                sq_dists = torch.pdist(z_u_sample, p=2).pow(2)
+                loss_uniform = torch.logsumexp(-2.0 * sq_dists, dim=0) - math.log(max(sq_dists.numel(), 1))
+            else:
+                loss_uniform = torch.tensor(0.0, device=device)
+
+            loss = loss_nce + cfg.lambda_smooth * loss_smooth + cfg.lambda_uniform * loss_uniform
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            optimizer.step()
+            running_loss += loss.item()
+
+        scheduler.step()
+        if epoch % 10 == 0:
+            logger.info(f"Epoch {epoch}: avg loss = {running_loss / (num_pairs/cfg.batch_size):.4f}")
+
+    model.eval()
+    return model
+
+def train_hyperbolic(cfg: Config, num_nodes: int, anchors: np.ndarray,
+                     positives: np.ndarray, edge_index: np.ndarray,
+                     dim: int) -> HyperbolicEmbedding:
+    """Train hyperbolic embeddings using a contrastive loss based on Poincaré distance."""
+    device = torch.device(cfg.device)
+    model = HyperbolicEmbedding(num_nodes, dim, c=1.0).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=cfg.lr_scheduler_step,
+                                                gamma=cfg.lr_scheduler_gamma)
+
+    anchors_t = torch.from_numpy(anchors).to(device)
+    positives_t = torch.from_numpy(positives).to(device)
+    num_pairs = anchors_t.numel()
+
+    if num_pairs == 0:
+        raise ValueError("No context pairs.")
+
+    tau = 0.1  # scaling factor
+
+    for epoch in range(1, cfg.epochs + 1):
+        perm = torch.randperm(num_pairs, device=device)
+        running_loss = 0.0
+        for start in range(0, num_pairs, cfg.batch_size):
+            idx = perm[start:start+cfg.batch_size]
+            a = anchors_t[idx]
+            p = positives_t[idx]
+            bsz = a.size(0)
+
+            neg_idx = torch.randint(0, num_nodes, (bsz, cfg.num_negatives), device=device)
+            z_a = model(a)
+            z_p = model(p)
+            z_n = model(neg_idx)
+
+            # Compute distances: positive distance
+            pos_dist = poincare_distance(z_a, z_p)
+            neg_dist = torch.zeros(bsz, cfg.num_negatives, device=device)
+            for j in range(cfg.num_negatives):
+                neg_dist[:, j] = poincare_distance(z_a, z_n[:, j, :])
+
+            # Use negative distance as similarity
+            logits = torch.cat([-pos_dist.unsqueeze(1), -neg_dist], dim=1) / tau
+            labels = torch.zeros(bsz, dtype=torch.long, device=device)
+            loss_nce = F.cross_entropy(logits, labels)
+
+            loss = loss_nce
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            optimizer.step()
+            running_loss += loss.item()
+
+        scheduler.step()
+        if epoch % 10 == 0:
+            logger.info(f"Epoch {epoch}: avg loss = {running_loss / (num_pairs/cfg.batch_size):.4f}")
+
+    model.eval()
+    return model
+
+# ----------------------------------------------------------------------
+# 5. Evaluation
+# ----------------------------------------------------------------------
+def compute_stopping_times(values: np.ndarray) -> np.ndarray:
+    """Memoized stopping times for odd nodes."""
+    cache = {1: 0}
+    sigma = np.empty(len(values), dtype=np.float64)
+    for i, n in enumerate(values):
+        path, cur = [], int(n)
+        while cur not in cache:
+            path.append(cur)
+            m = 3 * cur + 1
+            k = v2(m)
+            cur = m >> k
+        base = cache[cur]
+        for depth, node in enumerate(reversed(path), start=1):
+            cache[node] = base + depth
+        sigma[i] = cache[int(n)]
+    return sigma
+
+def evaluate_2adic_correlation(embeddings: torch.Tensor, values: np.ndarray,
+                               cfg: Config, seed: int) -> Dict:
+    """
+    Compute Spearman correlation between Euclidean distances
+    and 2‑adic distance. Also compute per‑valuation correlations.
+    """
+    rng = np.random.default_rng(seed)
+    n = len(values)
+    # sample pairs
+    num_pairs = min(cfg.eval_pairs, max(10, n*(n-1)//2))
+    i = rng.integers(0, n, size=num_pairs)
+    j = rng.integers(0, n, size=num_pairs)
+    keep = i != j
+    i, j = i[keep], j[keep]
+    if i.size == 0:
+        return {"global_rho": 0.0, "global_p": 1.0, "per_val": {}}
+
+    # Compute latent distances - FIX: detach before numpy
+    z = embeddings.detach().cpu()
+    latent_dist = torch.norm(z[i] - z[j], dim=1).numpy()
+
+    # 2‑adic distances
+    diffs = np.abs(values[i].astype(np.int64) - values[j].astype(np.int64))
+    val2 = np.array([v2(int(d)) for d in diffs], dtype=np.float64)
+    d2 = np.exp2(-val2)
+
+    # Global Spearman
+    rho, pval = spearmanr(latent_dist, d2)
+
+    # Per‑valuation: group by val2
+    per_val = {}
+    unique_vals = np.unique(val2)
+    for v in unique_vals:
+        mask = val2 == v
+        if np.sum(mask) > 10:  # enough samples
+            rho_v, pval_v = spearmanr(latent_dist[mask], d2[mask])
+            per_val[int(v)] = {"rho": float(rho_v), "p": float(pval_v), "count": int(np.sum(mask))}
+
+    return {"global_rho": float(rho), "global_p": float(pval), "per_val": per_val}
+
+def linear_probe_regression(embeddings: torch.Tensor, sigma: np.ndarray,
+                            cfg: Config) -> Dict:
+    """Linear regression with cross‑validation."""
+    X = embeddings.detach().cpu().numpy()
+    y = sigma
+    kf = KFold(n_splits=cfg.reg_cv_folds, shuffle=True, random_state=cfg.seed)
+    r2_scores = cross_val_score(LinearRegression(), X, y, cv=kf, scoring='r2')
+    mse_scores = -cross_val_score(LinearRegression(), X, y, cv=kf, scoring='neg_mean_squared_error')
+    return {"r2_mean": float(r2_scores.mean()), "r2_std": float(r2_scores.std()),
+            "mse_mean": float(mse_scores.mean()), "mse_std": float(mse_scores.std())}
+
+# ----------------------------------------------------------------------
+# 6. Visualization
+# ----------------------------------------------------------------------
+def visualize_tsne(embeddings: torch.Tensor, values: np.ndarray, sigma: np.ndarray,
+                   cfg: Config, prefix: str):
+    """t‑SNE plot colored by residue mod 16 and log stopping time."""
+    rng = np.random.default_rng(cfg.seed + 2)
+    n_vis = min(cfg.n_vis, len(values))
+    sel = rng.choice(len(values), size=n_vis, replace=False)
+    z = embeddings.detach().cpu().numpy()[sel]
+    vals, sig = values[sel], sigma[sel]
+
+    effective_perp = min(cfg.tsne_perplexity, max(1.0, (n_vis - 1) / 3.0))
+    logger.info(f"t‑SNE on {n_vis} nodes, perplexity={effective_perp:.1f}")
+    xy = TSNE(n_components=2, perplexity=effective_perp, init='pca',
+              learning_rate='auto', random_state=cfg.seed).fit_transform(z)
+
+    fig, axes = plt.subplots(1, 2, figsize=(22, 9))
+    # residue mod 16
+    residues = vals % 16
+    unique_res = sorted(np.unique(residues))
+    palette = sns.color_palette("husl", len(unique_res))
+    for c, r in enumerate(unique_res):
+        mask = residues == r
+        axes[0].scatter(xy[mask,0], xy[mask,1], s=10, color=palette[c],
+                        label=f"n≡{r} mod 16", alpha=0.8)
+    axes[0].set_title("Residue classes mod 16")
+    axes[0].legend(loc='best', fontsize=8)
+
+    # log stopping time
+    sc = axes[1].scatter(xy[:,0], xy[:,1], c=np.log1p(sig), cmap='viridis', s=10, alpha=0.8)
+    axes[1].set_title("log(1+σ(n))")
+    fig.colorbar(sc, ax=axes[1])
+    plt.suptitle(f"t‑SNE – {prefix}")
+    plt.tight_layout()
+    path = Path(cfg.output_dir) / f"tsne_{prefix}.png"
+    plt.savefig(path, dpi=cfg.fig_dpi, bbox_inches='tight')
+    plt.close()
+    logger.info(f"Saved t‑SNE to {path}")
+
+def visualize_scaling_analysis(scaling_results: List[Dict], cfg: Config):
+    """Generate scaling plots showing how metrics change with N."""
+    if not scaling_results:
+        return
+    
+    # Extract data
+    n_values = [r['n_max'] for r in scaling_results]
+    correlations = [r['correlation']['global_rho'] for r in scaling_results]
+    r2_scores = [r['regression']['r2_mean'] for r in scaling_results]
+    num_nodes = [r['num_nodes'] for r in scaling_results]
+    num_edges = [r['num_edges'] for r in scaling_results]
+    
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    
+    # Plot 1: Correlation vs N
+    axes[0, 0].plot(n_values, correlations, 'o-', linewidth=2, markersize=8, color='blue')
+    axes[0, 0].axhline(y=0, color='gray', linestyle='--', alpha=0.5)
+    axes[0, 0].set_xlabel('N (upper bound)')
+    axes[0, 0].set_ylabel('2‑adic Correlation (ρ)')
+    axes[0, 0].set_title('2‑adic Correlation vs Graph Size')
+    axes[0, 0].grid(True, alpha=0.3)
+    axes[0, 0].set_xscale('log')
+    
+    # Plot 2: R² vs N
+    axes[0, 1].plot(n_values, r2_scores, 'o-', linewidth=2, markersize=8, color='green')
+    axes[0, 1].set_xlabel('N (upper bound)')
+    axes[0, 1].set_ylabel('Regression R²')
+    axes[0, 1].set_title('Stopping Time Prediction vs Graph Size')
+    axes[0, 1].grid(True, alpha=0.3)
+    axes[0, 1].set_xscale('log')
+    
+    # Plot 3: Number of nodes and edges vs N
+    axes[1, 0].plot(n_values, num_nodes, 'o-', linewidth=2, markersize=8, label='Nodes', color='red')
+    axes[1, 0].plot(n_values, num_edges, 's-', linewidth=2, markersize=8, label='Edges', color='orange')
+    axes[1, 0].set_xlabel('N (upper bound)')
+    axes[1, 0].set_ylabel('Count')
+    axes[1, 0].set_title('Graph Size Scaling')
+    axes[1, 0].legend()
+    axes[1, 0].grid(True, alpha=0.3)
+    axes[1, 0].set_xscale('log')
+    axes[1, 0].set_yscale('log')
+    
+    # Plot 4: Correlation vs number of nodes
+    axes[1, 1].plot(num_nodes, correlations, 'o-', linewidth=2, markersize=8, color='purple')
+    axes[1, 1].axhline(y=0, color='gray', linestyle='--', alpha=0.5)
+    axes[1, 1].set_xlabel('Number of Nodes')
+    axes[1, 1].set_ylabel('2‑adic Correlation (ρ)')
+    axes[1, 1].set_title('Correlation vs Node Count')
+    axes[1, 1].grid(True, alpha=0.3)
+    axes[1, 1].set_xscale('log')
+    
+    plt.suptitle('Scaling Analysis of Collatz Graph Embeddings', fontsize=16, y=1.02)
+    plt.tight_layout()
+    
+    path = Path(cfg.output_dir) / "scaling_analysis.png"
+    plt.savefig(path, dpi=cfg.fig_dpi, bbox_inches='tight')
+    plt.close()
+    logger.info(f"Saved scaling analysis to {path}")
+
+# ----------------------------------------------------------------------
+# 7. Main Experiment Pipeline
+# ----------------------------------------------------------------------
+def run_experiment(cfg: Config) -> Dict:
+    """Run full pipeline for a given configuration."""
+    set_global_seeds(cfg.seed)
+
+    # 1. Build graph
+    g_rev = build_reverse_graph(cfg.n_max)
+    values = np.array(sorted(g_rev.nodes()), dtype=np.int64)
+    val_to_idx = {int(v): i for i, v in enumerate(values)}
+    num_nodes = len(values)
+    logger.info(f"Graph: {num_nodes} nodes, {g_rev.number_of_edges()} edges")
+
+    # 2. Walks
+    walker = WalkEngine(g_rev, values, val_to_idx, cfg.beta,
+                        use_weighted=cfg.use_weighted, seed=cfg.seed)
+    walks = walker.generate_walks(cfg.walks_per_node, cfg.walk_length)
+    anchors, positives = walker.extract_context_pairs(walks, cfg.window, cfg.max_pairs)
+    logger.info(f"Generated {walks.shape[0]} walks, {len(anchors)} context pairs")
+
+    # 3. Edge index for smoothness
+    if g_rev.number_of_edges() > 0:
+        edge_index = np.array([[val_to_idx[u], val_to_idx[v]] for u, v in g_rev.edges()],
+                              dtype=np.int64).T
+    else:
+        edge_index = np.empty((2,0), dtype=np.int64)
+
+    # 4. Train embedding
+    if cfg.model_type == "spherical":
+        model = train_spherical(cfg, num_nodes, anchors, positives, edge_index, cfg.embedding_dim)
+        embeddings = model.all_embeddings()
+    elif cfg.model_type == "hyperbolic":
+        model = train_hyperbolic(cfg, num_nodes, anchors, positives, edge_index, cfg.embedding_dim)
+        embeddings = model.all_embeddings()
+    else:
+        raise ValueError(f"Unknown model type: {cfg.model_type}")
+
+    # 5. Compute stopping times
+    sigma = compute_stopping_times(values)
+
+    # 6. Evaluate 2‑adic correlation
+    corr_results = evaluate_2adic_correlation(embeddings, values, cfg, cfg.seed+1)
+
+    # 7. Regression
+    reg_results = linear_probe_regression(embeddings, sigma, cfg)
+
+    # 8. Visualization
+    prefix = f"N{cfg.n_max}_{cfg.model_type}_{'weighted' if cfg.use_weighted else 'uniform'}"
+    visualize_tsne(embeddings, values, sigma, cfg, prefix)
+
+    # 9. Save results
+    results = {
+        "config": convert_to_serializable(cfg.__dict__),
+        "n_max": cfg.n_max,
+        "num_nodes": num_nodes,
+        "num_edges": g_rev.number_of_edges(),
+        "correlation": corr_results,
+        "regression": reg_results,
+        "sigma_stats": {"mean": float(np.mean(sigma)), "std": float(np.std(sigma))}
+    }
+    return results
+
+def run_scaling_analysis(cfg: Config) -> List[Dict]:
+    """Run experiments for multiple N values and collect results."""
+    logger.info("\n" + "="*70)
+    logger.info("STARTING SCALING ANALYSIS")
+    logger.info("="*70)
+    
+    scaling_results = []
+    
+    for n_val in cfg.scaling_n_values:
+        logger.info(f"\n{'='*50}")
+        logger.info(f"Running experiment for N = {n_val}")
+        logger.info(f"{'='*50}")
+        
+        # Create a new config for this N
+        n_cfg = Config()
+        for k, v in cfg.__dict__.items():
+            setattr(n_cfg, k, v)
+        n_cfg.n_max = n_val
+        # Adjust epochs and walks for smaller/larger graphs
+        if n_val <= 100:
+            n_cfg.epochs = 30
+            n_cfg.walks_per_node = 30
+        elif n_val <= 500:
+            n_cfg.epochs = 40
+            n_cfg.walks_per_node = 20
+        else:
+            n_cfg.epochs = 50
+            n_cfg.walks_per_node = 15
+        n_cfg.eval_pairs = min(50000, max(1000, n_val * 10))
+        n_cfg.output_dir = str(Path(cfg.output_dir) / f"scaling_N{n_val}")
+        Path(n_cfg.output_dir).mkdir(parents=True, exist_ok=True)
+        
+        try:
+            result = run_experiment(n_cfg)
+            scaling_results.append(result)
+            logger.info(f"✓ N={n_val}: ρ={result['correlation']['global_rho']:.4f}, R²={result['regression']['r2_mean']:.4f}")
+        except Exception as e:
+            logger.error(f"✗ Failed for N={n_val}: {e}")
+            # Add placeholder result
+            scaling_results.append({
+                "n_max": n_val,
+                "num_nodes": 0,
+                "num_edges": 0,
+                "correlation": {"global_rho": float('nan'), "global_p": 1.0, "per_val": {}},
+                "regression": {"r2_mean": float('nan'), "r2_std": 0.0, "mse_mean": float('nan'), "mse_std": 0.0},
+                "sigma_stats": {"mean": 0.0, "std": 0.0}
+            })
+    
+    return scaling_results
+
+# ----------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------
+def main():
+    # Base configuration
+    cfg = Config(
+        n_max=500,
+        epochs=50,
+        batch_size=512,
+        embedding_dim=32,
+        model_type="spherical",   # or "hyperbolic"
+        use_weighted=True,
+        beta=0.5,
+        lambda_smooth=0.1,
+        lambda_uniform=0.1,
+        eval_pairs=50000,
+        reg_cv_folds=5,
+        tune_beta=False,
+        tune_lambda=False,
+        run_scaling_analysis=True,
+        scaling_n_values=[50, 100, 200, 500, 1000, 2000],
+        output_dir="outputs_enhanced",
+        seed=42
+    )
+
+    # Run scaling analysis across multiple N values
+    if cfg.run_scaling_analysis:
+        logger.info("Running scaling analysis over multiple N values...")
+        scaling_results = run_scaling_analysis(cfg)
+        
+        # Save scaling results
+        scaling_path = Path(cfg.output_dir) / "scaling_results.json"
+        with open(scaling_path, "w") as f:
+            json.dump(convert_to_serializable(scaling_results), f, indent=2)
+        logger.info(f"Scaling results saved to {scaling_path}")
+        
+        # Generate scaling plots
+        visualize_scaling_analysis(scaling_results, cfg)
+        
+        # Print summary table
+        print("\n" + "="*80)
+        print("SCALING ANALYSIS SUMMARY")
+        print("="*80)
+        print(f"{'N':>8} | {'Nodes':>8} | {'Edges':>8} | {'Correlation ρ':>14} | {'R²':>10}")
+        print("-"*80)
+        for r in scaling_results:
+            corr = r['correlation']['global_rho']
+            r2 = r['regression']['r2_mean']
+            print(f"{r['n_max']:>8} | {r['num_nodes']:>8} | {r['num_edges']:>8} | {corr:>14.4f} | {r2:>10.4f}")
+        print("="*80)
+        
+        # Also run a baseline for one representative N
+        logger.info("\nRunning baseline comparison for N=500...")
+        cfg_uniform = Config()
+        for k, v in cfg.__dict__.items():
+            setattr(cfg_uniform, k, v)
+        cfg_uniform.n_max = 500
+        cfg_uniform.use_weighted = False
+        cfg_uniform.output_dir = str(Path(cfg.output_dir) / "baseline_uniform")
+        Path(cfg_uniform.output_dir).mkdir(parents=True, exist_ok=True)
+        res_uniform = run_experiment(cfg_uniform)
+        
+        print("\nBaseline (uniform walks) for N=500:")
+        print(f"  2‑adic correlation: ρ = {res_uniform['correlation']['global_rho']:.4f}")
+        print(f"  Regression R²: {res_uniform['regression']['r2_mean']:.4f}")
+        
+    else:
+        # Single experiment
+        results = run_experiment(cfg)
+        print("\n" + "="*70)
+        print("FINAL RESULTS")
+        print(f"  Model: {cfg.model_type}, {'Weighted' if cfg.use_weighted else 'Uniform'} walks")
+        print(f"  N = {cfg.n_max}, nodes = {results['num_nodes']}")
+        print(f"  2‑adic correlation: ρ = {results['correlation']['global_rho']:.4f} (p={results['correlation']['global_p']:.3e})")
+        print(f"  Linear regression R²: {results['regression']['r2_mean']:.4f} ± {results['regression']['r2_std']:.4f}")
+        print("="*70)
+
+if __name__ == "__main__":
+    main()
